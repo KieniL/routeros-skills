@@ -1,0 +1,181 @@
+name: Build and Release RouterOS Skills
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "copilot-skills-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build individual skill ZIPs
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+          import stat
+
+          output = Path("dist")
+          output.mkdir(exist_ok=True)
+
+          skills = sorted(
+              path for path in Path(".").glob("routeros-*")
+              if path.is_dir() and (path / "SKILL.md").is_file()
+          )
+
+          if not skills:
+              raise SystemExit("ERROR: No skills found!")
+
+          print(f"Found {len(skills)} skills")
+
+          for skill in skills:
+              archive_path = output / f"{skill.name}.zip"
+
+              files = sorted(
+                  file for file in skill.rglob("*")
+                  if file.is_file()
+              )
+
+              with ZipFile(archive_path, "w", ZIP_DEFLATED) as archive:
+                  for file in files:
+                      relative_path = file.relative_to(skill).as_posix()
+
+                      info = ZipInfo(relative_path)
+                      info.date_time = (2020, 1, 1, 0, 0, 0)
+                      info.compress_type = ZIP_DEFLATED
+                      info.external_attr = (
+                          stat.S_IFREG | 0o644
+                      ) << 16
+
+                      archive.writestr(info, file.read_bytes())
+
+              with ZipFile(archive_path) as archive:
+                  names = archive.namelist()
+
+                  skill_files = [
+                      name for name in names
+                      if Path(name).name == "SKILL.md"
+                  ]
+
+                  if skill_files != ["SKILL.md"]:
+                      raise SystemExit(
+                          f"ERROR: Invalid SKILL.md in {skill.name}"
+                      )
+
+                  too_deep = [
+                      name for name in names
+                      if len(Path(name).parts) > 3
+                  ]
+
+                  if too_deep:
+                      raise SystemExit(
+                          f"ERROR: Path depth exceeded in {skill.name}: "
+                          f"{too_deep}"
+                      )
+
+              print(f"Created: {archive_path}")
+          PY
+
+      - name: Download previous release ZIPs
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mkdir -p previous
+
+          PREVIOUS_TAG=$(gh release view \
+            --json tagName \
+            --jq '.tagName' 2>/dev/null || true)
+
+          if [ -z "$PREVIOUS_TAG" ]; then
+            echo "No previous release found."
+            echo "first_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Previous release: $PREVIOUS_TAG"
+            echo "first_run=false" >> "$GITHUB_OUTPUT"
+
+            gh release download "$PREVIOUS_TAG" \
+              --pattern "*.zip" \
+              --dir previous || true
+          fi
+
+      - name: Compare ZIP hashes
+        id: compare
+        shell: bash
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import hashlib
+          import os
+
+          current = Path("dist")
+          previous = Path("previous")
+
+          changed = []
+          unchanged = []
+          new = []
+
+          def sha256(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          for archive in sorted(current.glob("*.zip")):
+              old = previous / archive.name
+
+              if not old.exists():
+                  new.append(archive.name)
+                  print(f"NEW:       {archive.name}")
+              elif sha256(archive) != sha256(old):
+                  changed.append(archive.name)
+                  print(f"CHANGED:   {archive.name}")
+              else:
+                  unchanged.append(archive.name)
+                  print(f"UNCHANGED: {archive.name}")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## ZIP comparison\n\n")
+              summary.write(f"- New: {len(new)}\n")
+              summary.write(f"- Changed: {len(changed)}\n")
+              summary.write(f"- Unchanged: {len(unchanged)}\n\n")
+
+              for label, items in [
+                  ("New", new),
+                  ("Changed", changed),
+                  ("Unchanged", unchanged)
+              ]:
+                  if items:
+                      summary.write(f"### {label}\n")
+                      for item in items:
+                          summary.write(f"- `{item}`\n")
+                      summary.write("\n")
+
+          total_changed = len(new) + len(changed)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"has_changes={'true' if total_changed else 'false'}\n")
+          PY
+
+      - name: Upload ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: routeros-copilot-skills
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/*.zip
+          fail_on_unmatched_files: true
